@@ -30,7 +30,7 @@ below are generated: `make docs-index` rewrites them, and `make lint` fails whil
 - [`meta/`](meta/PURPOSE.md): The collection's runtime metadata - the ansible-core versions it supports.
 - [`roles/`](roles/PURPOSE.md): The collection's roles, one directory each.
 - [`tests/`](tests/PURPOSE.md): The collection's ansible-test sanity ignore lists.
-- [`tools/`](tools/PURPOSE.md): The host bootstrap (dev.py), the one piece of behaviour copied into every repo.
+- [`tools/`](tools/PURPOSE.md): The host bootstrap (dev.py) and the editor's environments (editor.py), copied into every repo.
 
 <!-- dk:index:end -->
 

@@ -1,5 +1,5 @@
 # Changes here will be overwritten by Copier; NEVER EDIT MANUALLY
-_commit: v2.6.2
+_commit: v2.13.0
 _src_path: gh:Richard-Lynch/template-core
 admin_bypass: false
 ask_targets: []
@@ -8,6 +8,11 @@ collection_name: workstation
 description: Workstation and device roles for Ansible estates
 galaxy_namespace: richard_lynch
 project_name: ansible-collection-workstation
+publish_galaxy_ansible: true
+publish_github_ansible: true
+publish_openartifact_ansible: true
+registry_ansible: prepare
+registry_url_ansible: https://openartifact-pilot.apps.bahumia.com/repos/ansible/api/
 release_app_id: 6379546
 repo_owner: code-is-magic
 stacks:

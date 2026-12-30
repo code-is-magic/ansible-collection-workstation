@@ -1,0 +1,24 @@
+{
+  "collections": [
+    {
+      "name": "ansible.utils",
+      "version": "6.0.0",
+      "sha256": "98bf2956b9950e2f8308d423be8d9da1e3123ee6956058d812cbeffdc14bce84"
+    },
+    {
+      "name": "community.general",
+      "version": "13.5.2",
+      "sha256": "98d4f280eb43c2483b3d23f7707b9d2fab4c1e5c586fe354a4f8201908ea9a7b"
+    },
+    {
+      "name": "community.library_inventory_filtering_v1",
+      "version": "1.1.5",
+      "sha256": "67192761bdbd62c8119ccfdb5b526083055c9204a96f2c2d6b7354723d781483"
+    },
+    {
+      "name": "richard_lynch.common",
+      "version": "1.2.0",
+      "sha256": "65c2b54f9629b90ef714aca8f3eb947529463fb25c9d2d5bfc247b4cb88bcf94"
+    }
+  ]
+}

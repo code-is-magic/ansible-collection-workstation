@@ -7,7 +7,8 @@ of the files git knows (tracked, and new ones it does not ignore; `build` takes 
 only, so a local file never reaches Galaxy) at that path under WORKSPACE, with the collections
 galaxy.yml depends on installed beside it from Galaxy. The template's own tooling is not the
 collection's content and is left out of the copy: this stack's files, and beside a collection at
-the repo's root everything else the template put there (TEMPLATE_PATHS).
+the repo's root everything else the template put there (TEMPLATE_PATHS). A helper of the collection's
+own in the root's tools/ is in the copy when ANSIBLE_INCLUDE names it.
 
 - `lint`: ansible-lint.
 - `sanity`: `ansible-test sanity` on this interpreter, in ansible-test's own venv. A test that it
@@ -26,21 +27,32 @@ the repo's root everything else the template put there (TEMPLATE_PATHS).
   private addresses, device MACs, email addresses and secret references have no place in a
   published collection's repo. Exemptions are read from `.disclose-allow` as the default branch
   has it, so a branch cannot widen its own.
-- `build`: the Galaxy tarball in ansible/dist/, with its sha256 beside it.
-- `status`: `namespace=`, `name=`, `version=`, `tag=` and `released=true|false` (a GitHub release
-  of that tag exists; needs GH_TOKEN and GITHUB_REPOSITORY), one per line, for CI.
+- `build`: the collection's tarball in ansible/dist/, with its sha256 beside it. The same files give
+  the same bytes, whenever and wherever they are built, and what was built is installed from a
+  directory outside the checkout. `--committed` (a release) refuses files that differ from HEAD.
+- `status`: `namespace=`, `name=`, `version=`, `tag=`, `release=true|false` and `warning=`, one per
+  line, for ansible-publish.yml: whether this commit is the one that releases galaxy.yml's version
+  to the destinations in `--publish` (needs GH_TOKEN, GITHUB_REPOSITORY and GITHUB_SHA).
+- `link`: the collection's code under its import name, `ansible_collections.<namespace>.<name>`, in the
+  environment this runs in. Ansible makes that name up when it loads a collection, so without the link
+  an editor, a type checker or plain Python finds nothing there. Links, not a copy: it is the code itself.
 - `notes`: the CHANGELOG.md section of galaxy.yml's version, for the GitHub release.
 """
 
 import argparse
+import gzip
 import hashlib
+import http.client
 import importlib.metadata
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import sysconfig
+import tarfile
 import tempfile
 import tomllib
 import urllib.error
@@ -55,16 +67,32 @@ STACK = Path(__file__).resolve().parent
 # `origin/main` would win over the short one, and could make a gate read nothing.
 DEFAULT_BRANCH = "refs/remotes/origin/main"
 DIST = STACK / "dist"
-OWN_FILES = {"collection.py", "stack.mk", "pyproject.toml", "uv.lock", "PURPOSE.md"}
+OWN_FILES = {
+    ".python-version",
+    "PURPOSE.md",
+    "collection.py",
+    "collection_source.py",
+    "registry_fetch.py",
+    "registry.url",
+    "collections.lock.json",
+    "pyproject.toml",
+    "pyrefly.toml",
+    "stack.mk",
+    "uv.lock",
+}
+# What `link` puts under the import name: never the whole directory, which holds the environment itself.
+LINKED = ("galaxy.yml", "meta", "playbooks", "plugins", "roles", "tests")
 # Beside a collection at the repo's root: what the template put there (a test in template-core
 # holds the list to a rendered repo). README.md, .gitignore and docs/ of your own are the collection's.
 TEMPLATE_PATHS = (
     ".claude", ".copier-answers.yml", ".devcontainer", ".editorconfig", ".gitattributes", ".githooks",
-    ".github", ".hadolint.yaml", ".mcp.json", ".pre-commit-config.yaml", "AGENTS.md", "CLAUDE.md",
+    ".github", ".hadolint.yaml", ".mcp.json", ".pre-commit-config.yaml", ".vscode", "AGENTS.md", "CLAUDE.md",
     "Makefile", "REPO.md", "_typos.toml", "compose.yaml", "data", "docs/PURPOSE.md", "docs/template",
     "logs", "make", "project.mk", "renovate.json5", "tools", "typos.base.toml", "zizmor.yml", STACK.name,
 )  # fmt: skip
-# ansible-devkit's checks of Ansible content. Its others are not run: runner-guards.yml
+# The template's own in tools/, where a collection at the repo's root may keep helpers that it ships.
+TEMPLATE_TOOLS = ("tools/dev.py", "tools/editor.py", "tools/PURPOSE.md")
+# ansible-devkit's checks of Ansible content. Its others are not run: the core's runner-guards.yml
 # runs workflow-fork-guard and lab-triggers, and the rest check an estate repo's rulebook, Home
 # Assistant plays and hard-coded facts, which a collection has none of.
 GATES = (
@@ -165,9 +193,34 @@ selector = "ci/affected-scenarios.sh"
 """
 
 
+def included() -> list[str]:
+    """The files in tools/ that project.mk says are the collection's (ANSIBLE_INCLUDE)."""
+    return os.environ.get("ANSIBLE_INCLUDE", "").split()
+
+
+def check_included(root: Path) -> None:
+    """Refuse an ANSIBLE_INCLUDE that would ship something else than a named file of the collection's."""
+    tracked = (git("ls-files", "-z", cwd=root) or "").split("\0") if included() else []
+    for file in included():
+        if root == STACK:
+            why = "everything git tracks in ansible/ is built already: move the file there"
+        elif not file.startswith("tools/") or file in TEMPLATE_TOOLS:
+            why = "it takes files of your own in tools/, and the rest of the collection is built already"
+        elif file not in tracked:
+            why = "git tracks no file of that name (name each file: no directory, no pattern)"
+        elif (root / file).is_symlink() or not (root / file).is_file():
+            why = "it is a link, or it is gone"
+        else:
+            continue
+        msg = f"ANSIBLE_INCLUDE names {file}: {why}"
+        raise CollectionError(msg)
+
+
 def template_owned(file: str, root: Path) -> bool:
     if root == STACK:
         return Path(file).parts[:1] in [(own,) for own in OWN_FILES]
+    if file in included():
+        return False
     return any(file == path or file.startswith(f"{path}/") for path in TEMPLATE_PATHS)
 
 
@@ -185,31 +238,172 @@ def own_ignores(copy: Path, root: Path) -> None:
             ignores.write_text("".join(own))
 
 
+def locked_dependencies(root: Path) -> list[str]:
+    """Read the complete mapping, including flow-style YAML, for offline range validation."""
+    import registry_fetch
+    import yaml  # Included with ansible-core. Release-only commands never load this module.
+
+    try:
+        document = yaml.safe_load((root / "galaxy.yml").read_text(encoding="utf-8"))
+    except yaml.YAMLError as error:
+        raise CollectionError("invalid galaxy.yml") from error
+    if not isinstance(document, dict):
+        raise CollectionError("expected galaxy.yml to be a mapping")
+    required = document.get("dependencies")
+    if not isinstance(required, dict) or not required:
+        raise CollectionError("the active reader requires a non-empty dependencies mapping")
+    wanted = []
+    for name, constraint in required.items():
+        if (not isinstance(name, str) or not registry_fetch.FQCN.fullmatch(name)
+                or not isinstance(constraint, str) or not constraint.strip()):
+            raise CollectionError("invalid dependency name or range in galaxy.yml")
+        wanted.append(f"{name}:{constraint.strip()}")
+    return wanted
+
+
+def registry_active() -> bool:
+    """Only a missing marker disables the reader. A prepared marker keeps the old installer."""
+    marker = STACK / "registry.url"
+    try:
+        marker.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise CollectionError("cannot inspect ansible/registry.url") from error
+    try:
+        if marker.is_symlink() or not marker.is_file():
+            raise CollectionError("unsafe ansible/registry.url")
+        header, state, endpoint = marker.read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError) as error:
+        raise CollectionError("invalid ansible/registry.url") from error
+    import registry_fetch
+
+    group = registry_fetch.GROUP.fullmatch(endpoint)
+    if (not header.startswith("#") or state not in {"prepare", "active"}
+            or not group or (group[2] and not 1 <= int(group[2]) <= 65535)):
+        raise CollectionError("invalid ansible/registry.url")
+    return state == "active"
+
+
+def download_galaxy(folder: Path, versions: dict[str, str], env: dict[str, str]) -> None:
+    """Fetch just the locked versions into a new directory, without private credentials."""
+    import collection_source
+
+    command = [
+        "ansible-galaxy", "collection", "download", "--no-deps", "--no-cache",
+        "--download-path", str(folder), *(f"{name}:{version}" for name, version in versions.items()),
+    ]
+    public = env | {
+        "ANSIBLE_GALAXY_SERVER_LIST": "selected",
+        "ANSIBLE_GALAXY_SERVER_SELECTED_URL": collection_source.PUBLIC,
+    }
+    try:
+        result = subprocess.run(
+            command, cwd=folder.parent, env=public, timeout=180, check=False,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise CollectionError("locked Galaxy download timed out") from error
+    if result.returncode:
+        raise CollectionError("locked Galaxy download failed")
+    # Galaxy writes an install plan alongside its tarballs. Only our lock may select files.
+    plan = folder / "requirements.yml"
+    if not folder.is_symlink() and not plan.is_symlink() and plan.is_file():
+        plan.unlink()
+
+
+def install_lock(directory: Path, wanted: list[str], folder: Path | None) -> None:
+    """Bridge only verified original archives across the trust boundary."""
+    import registry_fetch
+
+    try:
+        pins = registry_fetch.read_lock(STACK / "collections.lock.json")
+        expected = {pin.name: pin.version for pin in pins}
+        if not pins or not {item.partition(":")[0] for item in wanted} <= expected.keys():
+            raise CollectionError("collections.lock.json must include each galaxy.yml dependency")
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            private = base / "originals"
+            private.mkdir()
+            cfg = base / "ansible.cfg"
+            cfg.write_text("[defaults]\n")
+            env = {name: os.environ[name] for name in ("PATH", "LANG", "LC_ALL") if name in os.environ}
+            env.update(HOME=scratch, ANSIBLE_CONFIG=str(cfg), ANSIBLE_COLLECTIONS_PATH=str(directory),
+                       ANSIBLE_COLLECTIONS_SCAN_SYS_PATH="false")
+            if folder is None:
+                download_galaxy(private, expected, env)
+            else:
+                registry_fetch.verify(folder, pins)
+                for pin in pins:
+                    shutil.copyfile(folder / pin.filename, private / pin.filename)
+            registry_fetch.verify(private, pins)
+            command = ["ansible-galaxy", "collection", "install", "--offline", "-p", str(directory)]
+            for args in ([str(private / pin.filename) for pin in pins], wanted):
+                result = subprocess.run([*command, *args], cwd=base, env=env, check=False)  # noqa: S603
+                if result.returncode:
+                    raise CollectionError("offline collection installation or dependency validation failed")
+            for pin in pins:
+                metadata = directory / "ansible_collections" / Path(*pin.name.split(".")) / "MANIFEST.json"
+                info = json.loads(metadata.read_bytes())["collection_info"]
+                if info["version"] != pin.version or f"{info['namespace']}.{info['name']}" != pin.name:
+                    raise CollectionError("installed collection differs from the lock")
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise CollectionError("could not verify the locked collection originals") from error
+
+
 def workspace(root: Path, *, install: bool = True, new_files: bool = True) -> tuple[Path, dict[str, str]]:
     """A fresh copy of the collection where ansible-test accepts it, and its dependencies."""
+    import collection_source  # not used by the standalone release-status and disclosure scripts
+
     namespace, name, _version = identity(root)
-    copy = WORKSPACE / "ansible_collections" / namespace / name
+    locked = install and registry_active()
+    scoped = os.environ.get("ANSIBLE_LOCK_SOURCE", "")
+    selection = scoped or os.environ.get("ANSIBLE_COLLECTION_SOURCE", "") or "openartifact"
+    if install and scoped and not locked:
+        raise CollectionError("ANSIBLE_LOCK_SOURCE requires an active collection lock")
+    if locked and (selection not in ("openartifact", "github", "galaxy") or collection_source.AUTH):
+        raise CollectionError("select only one supported collection source, without credentials")
+    try:
+        source = collection_source.selected() if install and not locked else None
+    except collection_source.SourceError as error:
+        raise CollectionError(str(error)) from error
+    directory = WORKSPACE / source.key if source else WORKSPACE
+    if locked:
+        directory = WORKSPACE / "verified" / selection
+        if directory.exists():
+            shutil.rmtree(directory)
+    copy = directory / "ansible_collections" / namespace / name
     shutil.rmtree(copy, ignore_errors=True)
     listed = subprocess.run(  # noqa: S603
         ["git", "ls-files", "-z", "--cached", *(["--others", "--exclude-standard"] if new_files else [])],  # noqa: S607
         cwd=root, capture_output=True, text=True, check=True,
     ).stdout  # fmt: skip
+    check_included(root)
     for file in filter(None, listed.split("\0")):
-        source = root / file
+        original = root / file
         if template_owned(file, root):
             continue
         # a deleted file is still listed until it is staged; a link is copied as a link
-        if source.is_symlink() or source.is_file():
+        if original.is_symlink() or original.is_file():
             target = copy / file
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target, follow_symlinks=False)
+            shutil.copy2(original, target, follow_symlinks=False)
     if not (copy / "galaxy.yml").is_file():
         msg = "git does not track galaxy.yml: `git add` the collection first (only tracked files are built)"
         raise CollectionError(msg)
     own_ignores(copy, root)
-    env = {"ANSIBLE_COLLECTIONS_PATH": str(WORKSPACE)}
-    if install and (wanted := dependencies(root)):
-        run("ansible-galaxy", "collection", "install", "-p", str(WORKSPACE), *wanted, cwd=copy)
+    env = {"ANSIBLE_COLLECTIONS_PATH": str(directory)}
+    if install and (wanted := locked_dependencies(root) if locked else dependencies(root)):
+        if locked:
+            folder = "registry-ci" if os.environ.get("CI") == "true" else f"registry-{selection}"
+            install_lock(directory, wanted, None if selection == "galaxy" else STACK.parent / "logs" / folder)
+        elif source:
+            try:
+                source.install(copy, directory, wanted)
+            except collection_source.SourceError as error:
+                raise CollectionError(str(error)) from error
+        else:
+            run("ansible-galaxy", "collection", "install", "-p", str(directory), *wanted, cwd=copy)
     return copy, env
 
 
@@ -294,14 +488,83 @@ def units(root: Path, pythons: list[str]) -> None:
         run("ansible-test", "units", "--venv", "--python", version, "--color", cwd=copy, env=env)
 
 
-def build(root: Path) -> None:
+def as_json(value: object) -> bytes:
+    """As ansible-galaxy writes a collection's MANIFEST.json and FILES.json."""
+    return json.dumps(value, indent=True, sort_keys=True).encode()
+
+
+def normalise(tarball: Path) -> None:
+    """Rewrite ``tarball`` so that the same files always give the same bytes.
+
+    ansible-galaxy lists files in the directory's order and stamps the archive with the clock. A
+    release that is run again has to build what the first run published, or it could not finish it.
+    """
+    with tarfile.open(tarball, "r:gz") as built:
+        members = {member.name: member for member in built.getmembers()}
+        # a symlink stays one: it may point at a directory, or at the collection itself
+        files_in = [member for member in members.values() if member.isfile() or member.islnk()]
+        content = {member.name: file.read() for member in files_in if (file := built.extractfile(member))}
+    files = json.loads(content["FILES.json"])
+    files["files"].sort(key=lambda entry: entry["name"])
+    content["FILES.json"] = as_json(files)
+    manifest = json.loads(content["MANIFEST.json"])
+    manifest["file_manifest_file"]["chksum_sha256"] = hashlib.sha256(content["FILES.json"]).hexdigest()
+    content["MANIFEST.json"] = as_json(manifest)
+    first = ["MANIFEST.json", "FILES.json"]  # where ansible-galaxy looks for them
+    with (
+        tarball.open("wb") as raw,
+        gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0) as packed,
+        tarfile.open(fileobj=packed, mode="w") as archive,
+    ):
+        for name in [*first, *sorted(members.keys() - first)]:
+            member = tarfile.TarInfo(name)
+            old = members[name]
+            if name not in content:
+                member.type, member.linkname = old.type, old.linkname
+            member.mode = 0o755 if old.isdir() or old.mode & 0o100 else 0o644
+            data = content.get(name, b"")
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+
+
+def try_install(tarball: Path, namespace: str, name: str, version: str) -> None:
+    """Install ``tarball`` where neither the checkout nor Galaxy can help it, and check every file."""
+    with tempfile.TemporaryDirectory() as scratch:
+        there = Path(scratch)
+        env = {"ANSIBLE_COLLECTIONS_PATH": scratch}
+        # --force: site-packages has this collection already (`link`), and would count as the install
+        run(
+            "ansible-galaxy", "collection", "install", str(tarball), "-p", scratch, "--offline", "--no-deps",
+            "--force", cwd=there, env=env,
+        )  # fmt: skip
+        manifest = there / "ansible_collections" / namespace / name / "MANIFEST.json"
+        found = json.loads(manifest.read_text())["collection_info"] if manifest.is_file() else {}
+        if (found.get("namespace"), found.get("name"), found.get("version")) != (namespace, name, version):
+            msg = f"{tarball.name} does not install as {namespace}.{name} {version}"
+            raise CollectionError(msg)
+        run(
+            "ansible-galaxy", "collection", "verify", f"{namespace}.{name}", "-p", scratch, "--offline",
+            cwd=there, env=env,
+        )  # fmt: skip
+
+
+def build(root: Path, *, committed: bool = False) -> None:
     namespace, name, version = identity(root, release=True)
-    copy, env = workspace(root, new_files=False)
+    if committed:
+        changed = git("diff", "--name-only", "HEAD", "--", ".", cwd=root)
+        if changed is None or changed:
+            msg = f"a release is built from a commit, and these differ from it: {changed or 'no commit here'}"
+            raise CollectionError(" ".join(msg.split()))
+    copy, env = workspace(root, install=False, new_files=False)
     shutil.rmtree(DIST, ignore_errors=True)
     run("ansible-galaxy", "collection", "build", "--output-path", str(DIST), cwd=copy, env=env)
     tarball = DIST / f"{namespace}-{name}-{version}.tar.gz"
+    normalise(tarball)
+    try_install(tarball, namespace, name, version)
     digest = hashlib.sha256(tarball.read_bytes()).hexdigest()
-    (DIST / "sha256").write_text(f"{digest}  {tarball.name}\n")
+    # `sha256` is the name releases had before SHA256SUMS: the same line, for who reads the old one
+    for sums in ("SHA256SUMS", "sha256"):
+        (DIST / sums).write_text(f"{digest}  {tarball.name}\n")
     print(f"built {tarball} (sha256 {digest})")
 
 
@@ -385,38 +648,109 @@ def disclose(_root: Path, commit: str = "HEAD") -> None:
         run("devkit", "disclose", "--repo", str(repo), "--sha", head, *scope, cwd=repo)
 
 
-def released(tag: str) -> bool:
-    """Whether the GitHub release of ``tag`` exists.
+def ask(url: str, token: str = "", *, timeout: int = 30, status_only: bool = False) -> tuple[int, object]:
+    """The status and optionally JSON that ``url`` answers, or status 0 without an answer."""
+    headers = {"Accept": "application/json"} | ({"Authorization": f"Bearer {token}"} if token else {})
+    try:
+        # S310: the address is GitHub's API or the repo's GALAXY_SERVER, never a user's
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as answer:  # noqa: S310
+            return answer.status, None if status_only else json.load(answer)
+    except urllib.error.HTTPError as error:
+        return error.code, None
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        print(f"no answer from {url}: {type(error).__name__}", file=sys.stderr)
+        return 0, None
+
+
+def github(path: str, *, absent: bool = False) -> object:
+    """What GitHub's API says of this repo's ``path``; None for a 404 where ``absent`` is an answer.
 
     Raises:
-        CollectionError: GitHub gave anything but a yes or a no.
+        CollectionError: GitHub gave no answer to go by.
     """
-    repo, token = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GH_TOKEN")
-    if not repo or not token:
-        msg = "status needs GITHUB_REPOSITORY and GH_TOKEN (it asks GitHub for the release)"
-        raise CollectionError(msg)
     api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
-    request = urllib.request.Request(  # noqa: S310
-        f"{api}/repos/{repo}/releases/tags/{tag}",
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=30) as answer:  # noqa: S310
-            json.load(answer)
-    except urllib.error.HTTPError as error:
-        if error.code == 404:  # noqa: PLR2004
-            return False
-        msg = f"GitHub answered {error.code} for the release {tag}"
-        raise CollectionError(msg) from None
-    return True
+    code, answer = ask(f"{api}/repos/{os.environ['GITHUB_REPOSITORY']}/{path}", os.environ["GH_TOKEN"])
+    if code == 404 and absent:  # noqa: PLR2004 an HTTP status
+        return None
+    if code != 200:  # noqa: PLR2004 an HTTP status
+        msg = f"GitHub answered {code or 'nothing'} for {path}"
+        raise CollectionError(msg)
+    return answer
 
 
-def status(root: Path, prefix: str) -> None:
+def tagged(tag: str) -> str | None:
+    """The commit ``tag`` is at, or None without such a tag."""
+    refs = github(f"git/matching-refs/tags/{tag}")  # also finds v1.2.30 for v1.2.3
+    if not isinstance(refs, list) or f"refs/tags/{tag}" not in [ref["ref"] for ref in refs]:
+        return None
+    commit = github(f"commits/tags/{tag}")
+    return str(commit["sha"]) if isinstance(commit, dict) else None
+
+
+def on_galaxy(namespace: str, name: str, version: str) -> bool | None:
+    """Whether Galaxy has the version; None when it does not say, which must not stop the others."""
+    server = os.environ.get("GALAXY_SERVER") or "https://galaxy.ansible.com"
+    index = f"{server}/api/v3/plugin/ansible/content/published/collections/index"
+    code, _ = ask(f"{index}/{namespace}/{name}/versions/{version}/", timeout=5, status_only=True)
+    return {200: True, 404: False}.get(code)
+
+
+def status(root: Path, prefix: str, publish: list[str]) -> None:
+    """Whether this commit releases galaxy.yml's version.
+
+    A version belongs to the commit its tag is at: that commit releases it, however often it is
+    run, and no other does. So an ordinary merge releases nothing, and neither does a merge after a
+    release that failed half way: the warning says what is missing.
+    """
+    if missing := [key for key in ("GITHUB_REPOSITORY", "GH_TOKEN", "GITHUB_SHA") if not os.environ.get(key)]:
+        msg = f"status needs {', '.join(missing)} (it asks GitHub which commit the version's tag is at)"
+        raise CollectionError(msg)
     namespace, name, version = identity(root, release=True)
     tag = f"{prefix}{version}"
+    at, warning = tagged(tag), ""
+    release = at in (None, os.environ["GITHUB_SHA"])
+    if at is None and "galaxy" in publish and on_galaxy(namespace, name, version):
+        release = False
+        warning = (
+            f"Galaxy has {namespace}.{name} {version}, and no tag {tag} says which commit that is:"
+            " nothing is released. Release the next version"
+        )
+    elif not release:
+        lacking = []
+        if "github" in publish and github(f"releases/tags/{tag}", absent=True) is None:
+            lacking.append("GitHub")
+        if "galaxy" in publish and on_galaxy(namespace, name, version) is False:
+            lacking.append("Galaxy")
+        if lacking:
+            warning = (
+                f"{' and '.join(lacking)} has no release of {version}, whose tag {tag} is at {at}: this push"
+                " releases nothing. Re-run that commit's release, or release the next version"
+            )
     facts = {"namespace": namespace, "name": name, "version": version, "tag": tag}
-    facts["released"] = "true" if released(tag) else "false"
+    facts |= {"release": "true" if release else "false", "warning": warning}
     print("\n".join(f"{key}={value}" for key, value in facts.items()))
+
+
+def link(root: Path) -> None:
+    """Put the collection's directories where ``ansible_collections.<namespace>.<name>`` is imported from."""
+    namespace, name, _version = identity(root)
+    if sys.prefix == sys.base_prefix:
+        msg = "this Python is no virtual environment: `make setup`, or `make editor` on the host, runs it in one"
+        raise CollectionError(msg)
+    home = Path(sysconfig.get_path("purelib")) / "ansible_collections"
+    for old in home.glob("*/*/*"):  # of an earlier identity too, or that name would still import
+        if old.is_symlink() and old.readlink().parent == root:
+            old.unlink()
+    there = home / namespace / name
+    there.mkdir(parents=True, exist_ok=True)
+    for entry in LINKED:
+        if not (root / entry).exists():
+            continue
+        if (there / entry).exists() or (there / entry).is_symlink():
+            msg = f"{there} holds an installed {namespace}.{name}, which would hide the code here: remove it"
+            raise CollectionError(msg)
+        (there / entry).symlink_to(root / entry)
+    print(f"{namespace}.{name} imports from {root}")
 
 
 def notes(root: Path) -> None:
@@ -433,7 +767,7 @@ def notes(root: Path) -> None:
 
 
 ACTIONS = {
-    "lint": lint, "gates": gates, "disclose": disclose, "build": build, "notes": notes,
+    "lint": lint, "gates": gates, "disclose": disclose, "link": link, "notes": notes,
 }  # fmt: skip
 ON_PYTHONS = {"sanity": sanity, "units": units}
 
@@ -441,15 +775,21 @@ ON_PYTHONS = {"sanity": sanity, "units": units}
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("root", type=Path, help="the collection's directory (galaxy.yml's)")
-    parser.add_argument("action", choices=[*ACTIONS, *ON_PYTHONS, "status"])
+    parser.add_argument("action", choices=[*ACTIONS, *ON_PYTHONS, "build", "status"])
     parser.add_argument("--pythons", nargs="*", default=[], help="sanity, units: the managed hosts' Pythons")
     parser.add_argument("--tag-prefix", default="v", help="status: the release tag before the version")
+    parser.add_argument(
+        "--publish", nargs="*", default=[], choices=["github", "galaxy", "openartifact"], help="status: where releases go"
+    )
+    parser.add_argument("--committed", action="store_true", help="build: refuse files that differ from HEAD")
     parser.add_argument("--commit", default="HEAD", help="disclose: the last commit to read")
     args = parser.parse_args()
     root = args.root.resolve()
     try:
         if args.action == "status":
-            status(root, args.tag_prefix)
+            status(root, args.tag_prefix, args.publish)
+        elif args.action == "build":
+            build(root, committed=args.committed)
         elif args.action == "disclose":
             disclose(root, args.commit)
         elif args.action in ON_PYTHONS:

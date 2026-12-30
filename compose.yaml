@@ -13,6 +13,14 @@ services:
       args:
         PYTHON_VERSION: "3.14"
     command: ["sleep", "infinity"]
+    # Process 1 is Docker's init: it passes the stop signal on, so a stop takes no 10-second wait to
+    # be killed, and it reaps orphans (https://github.com/Richard-Lynch/template-core/issues/300).
+    init: true
+    # The only service, so no project network: Docker's default bridge. A network per checkout takes
+    # one of the daemon's ~31 address pools, which parallel worktrees exhaust
+    # (https://github.com/Richard-Lynch/template-core/issues/193). With db or web the services
+    # reach each other by name on this project's own network.
+    network_mode: bridge
     labels:
       # Rebuilt when .devcontainer/**, compose.yaml or a stack's services.yaml changes (dev.py env).
       config_hash: ${CONFIG_HASH:?run python3 tools/dev.py env}
@@ -33,8 +41,13 @@ services:
       - ${DEV_WORKSPACE:?run python3 tools/dev.py env}:${DEV_WORKSPACE}
       - ${DEV_GIT_COMMON:?run python3 tools/dev.py env}:${DEV_GIT_COMMON}
       - venv:/opt/venv
+      - ansible-venv:/opt/ansible-venv
+      # Each venv a second time, where the editor looks (.vscode/settings.json): the same path as on
+      # the host, whose own .venv, for another system, stays hidden here (docs/template/core.md).
+      - ansible-venv:${DEV_WORKSPACE:?run python3 tools/dev.py env}/ansible/.venv
       - uv-cache:/cache/uv
 volumes:
   venv: # this checkout's; `make clean` removes it
+  ansible-venv: # the ansible stack's tools, likewise
   uv-cache:
     external: true # shared by every checkout; dev.py env creates it, `make clean` keeps it
