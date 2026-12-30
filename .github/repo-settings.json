@@ -11,7 +11,9 @@
     "squash_merge_commit_title": "PR_TITLE"
   },
   "environments": {
-    "release": { "branches": ["main"] }
+    "release": { "branches": ["main"] },
+    "registry-read": { "branches": ["main"] }
   },
+  "immutable_releases": true,
   "pages": null
 }
