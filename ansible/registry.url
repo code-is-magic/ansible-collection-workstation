@@ -1,3 +1,3 @@
 # managed by template-core. Change registry_url_ansible through make update.
-prepare
+active
 https://openartifact-pilot.apps.bahumia.com/repos/ansible/api/
