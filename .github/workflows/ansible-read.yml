@@ -1,6 +1,10 @@
 # managed by template-core: runs on the default branch. Never run a PR's code with these credentials.
 name: Read Ansible originals
 on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 4 1 * *'
   workflow_dispatch:
     inputs:
       pr:
