@@ -20,4 +20,4 @@ required-version = ">=0.13"
 exclude-newer = "7 days" # cooldown; equals renovate minimumReleaseAge (D2)
 
 [tool.uv.sources]
-ansible-devkit = { git = "https://github.com/Richard-Lynch/ansible-devkit", tag = "v0.8.0" }
+ansible-devkit = { git = "https://github.com/code-is-magic/devkit-core", rev = "8836e6c4a3ba071d935b642c8c90cd3c6cb2f435", subdirectory = "ansible-tools" }
