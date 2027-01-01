@@ -101,13 +101,14 @@ DEV_PORTS = {
 # checkout's path, so `clean` finds them.
 CHECKOUT_LABEL = "template-core.checkout"
 # Where compose.yaml mounts a venv inside the checkout, for the editor (.vscode/settings.json).
-VENV_MOUNT = re.compile(r"^ *- [\w-]+:\$\{DEV_WORKSPACE:[^}]*\}/(\S+/\.venv)$", re.MULTILINE)
-SHARED_VOLUMES = ("uv-cache", "pnpm-store")
+VENV_MOUNT = re.compile(r"^ *target: \$\{DEV_WORKSPACE:[^}]*\}/(\S+/\.venv)$", re.MULTILINE)
+UV_SHARED_VOLUME = "uv-shared"
+SHARED_VOLUMES = (UV_SHARED_VOLUME, "pnpm-store")
 APP_PORT = 8000  # of the app's dev server, in the devcontainer
 # `dk` on the host (`make repo-check|apply`: an admin gh token never enters the container, OD-9),
 # at the commit the dev image installs: the pin has one home, .devcontainer/Dockerfile, with its
 # release tag in the renovate comment on the line above.
-DEVKIT_CORE = "https://github.com/Richard-Lynch/devkit-core"
+DEVKIT_CORE = "https://github.com/code-is-magic/devkit-core"
 DEVKIT_PIN = re.compile(
     r"^# +renovate: .*\bversion=(\S+)\nARG DEVKIT_CORE_REF=([0-9a-f]{40})$", re.MULTILINE
 )
@@ -230,7 +231,19 @@ HANDOVER_S = 60  # for a command's secrets to reach it, once it is being started
 # has ended. The file is there, empty, once the command begins. Without its directory the call was
 # stopped before that: the wrapper starts nothing.
 STATUS_VAR = "DEV_RUN_STATUS"
+IDLE_MARKER = "/dev/shm/template-core-stopping"  # ruff: ignore[hardcoded-temp-file] per-container marker
+IDLE_MESSAGE = (
+    "dev.py: the devcontainer is just stopping, as nobody used it: run this again in a few seconds"
+)
+GONE_MESSAGE = (
+    "dev.py: the devcontainer stopped before the command could begin (is it stopping, or was it "
+    "brought down?): run it again"
+)
+IDLE_DEFAULT_MINUTES = 60
+IDLE_DIGITS = 6  # more would overflow the watcher's shell arithmetic and stop the stack at once
 WRAPPER = (
+    f'if [ -e "{IDLE_MARKER}" ]; then echo "{IDLE_MESSAGE}" >&2; '
+    'echo 75 > "$DEV_RUN_STATUS"; exit 75; fi; '
     'trap : INT TERM HUP QUIT; { true > "$DEV_RUN_STATUS"; } 2>/dev/null || exit 1; '
     '"$@"; { echo "$?" > "$DEV_RUN_STATUS"; } 2>/dev/null'
 )
@@ -406,10 +419,14 @@ def capture(*argv: str) -> str:
     return result.stdout.strip()
 
 
+def project_name_for(root: Path) -> str:
+    """A checkout's compose project, derived from its absolute path."""
+    base = re.sub(r"[^a-z0-9_-]", "", root.name.lower()).lstrip("-_") or "repo"
+    return f"{base}-{hashlib.sha256(str(root).encode()).hexdigest()[:8]}"
+
+
 def project_name() -> str:
-    """This checkout's compose project: its directory's name plus a hash of its path."""
-    base = re.sub(r"[^a-z0-9_-]", "", ROOT.name.lower()).lstrip("-_") or "repo"
-    return f"{base}-{hashlib.sha256(str(ROOT).encode()).hexdigest()[:8]}"
+    return project_name_for(ROOT)
 
 
 def config_hash() -> str:
@@ -433,13 +450,52 @@ def git_common_dir() -> Path:
     return Path(result.stdout.strip()) if result.returncode == 0 else ROOT
 
 
-def env_file() -> str:
+def idle_stop_minutes() -> int:
+    """Machine git config wins over the project's answer; old projects use the default."""
+    config = subprocess.run(
+        ["git", "config", "--show-origin", "--get", "template-core.idleStopMinutes"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if config.returncode not in (0, 1):
+        msg = "can't read template-core.idleStopMinutes from git config"
+        raise DevError(msg)
+    if config.returncode == 0:
+        origin, _, value = config.stdout.rstrip("\n").partition("\t")
+        setting, where = "template-core.idleStopMinutes", f"git config, {origin}"
+    else:
+        answers = ROOT / ".copier-answers.yml"
+        text = answers.read_text() if answers.is_file() else ""
+        match = re.search(r"^idle_stop_minutes:[ \t]*(.*)$", text, re.MULTILINE)
+        value = match.group(1).strip() if match else str(IDLE_DEFAULT_MINUTES)
+        setting, where = "idle_stop_minutes", str(answers) if match else "the default"
+    if not re.fullmatch("[0-9]+", value) or len(value) > IDLE_DIGITS:
+        msg = (
+            f"{setting} is {value!r} (set in {where}): expected a whole number of minutes, "
+            f"0 to {'9' * IDLE_DIGITS} (0 never stops the stack)"
+        )
+        raise DevError(msg)
+    return int(value)
+
+
+def kept_idle_minutes() -> int:
+    """The value .env has now (the default if none): `down` and `clean` don't need the setting."""
+    path = ROOT / ".env"
+    text = path.read_text() if path.is_file() else ""
+    found = re.search(r"^IDLE_STOP_MINUTES=([0-9]+)$", text, re.MULTILINE)
+    return int(found[1]) if found else IDLE_DEFAULT_MINUTES
+
+
+def env_file(*, validate_idle: bool = True) -> str:
     # DEV_WORKSPACE is the path exactly as the devcontainer CLI names it (no symlinks resolved).
     return (
         f"COMPOSE_PROJECT_NAME={project_name()}\n"
         f"CONFIG_HASH={config_hash()}\n"
         f"DEV_WORKSPACE={ROOT}\n"
         f"DEV_GIT_COMMON={git_common_dir()}\n"
+        f"IDLE_STOP_MINUTES={idle_stop_minutes() if validate_idle else kept_idle_minutes()}\n"
     )
 
 
@@ -502,11 +558,94 @@ def outdated() -> str | None:
     return None
 
 
+def helper_image() -> str:
+    """The pinned dev base image is also the volume helper's image."""
+    dockerfile = ROOT / ".devcontainer" / "Dockerfile"
+    try:
+        source = dockerfile.read_text()
+    except OSError as exc:
+        msg = f"cannot read {dockerfile}: {exc}"
+        raise DevError(msg) from exc
+    digest = r"sha256:[0-9a-f]{64}"
+    match = re.search(rf"^FROM (debian:[^\s@]+@{digest}) AS dev$", source, re.MULTILINE)
+    if not match:
+        msg = f"{dockerfile}: pinned Debian dev base image not found"
+        raise DevError(msg)
+    return match[1]
+
+
+def valid_checkout_id(project: str) -> bool:
+    return (
+        bool(project) and project not in (".", "..") and "/" not in project and "\\" not in project
+    )
+
+
+def run_shared_helper(script: str, project: str, *args: str) -> None:
+    if not valid_checkout_id(project):
+        msg = "invalid checkout id: expected one non-empty path component"
+        raise DevError(msg)
+    command = [
+        "docker",
+        "run",
+        "--rm",
+        "--mount",
+        f"source={UV_SHARED_VOLUME},target=/uv",
+        helper_image(),
+        "sh",
+        "-c",
+        script,
+        "sh",
+        project,
+        *args,
+    ]
+    if watched(command, "the shared environment helper"):
+        msg = "shared environment helper failed; Docker's error is above"
+        raise DevError(msg)
+
+
+def make_shared_environment() -> None:
+    script = (
+        'mkdir -p /uv/cache /uv/envs "/uv/envs/$1/venv" '
+        '"/uv/envs/$1/ansible-venv" && '
+        'chown root:root /uv/cache /uv/envs "/uv/envs/$1" '
+        '"/uv/envs/$1/venv" "/uv/envs/$1/ansible-venv" && '
+        'chmod 0755 /uv/envs "/uv/envs/$1" && '
+        'chmod 1777 /uv/cache "/uv/envs/$1/venv" "/uv/envs/$1/ansible-venv" && '
+        'printf "%s\\n" "$2" > "/uv/envs/$1/checkout"'
+    )
+    run_shared_helper(script, project_name(), str(ROOT))
+
+
+def remove_shared_environment(project: str) -> None:
+    run_shared_helper('rm -rf -- "/uv/envs/$1"', project)
+
+
+def old_volumes() -> None:
+    """Remove this project's pre-shared environments; Docker reports volumes still in use."""
+    for name in ("venv", "ansible-venv"):
+        volumes = capture(
+            "docker",
+            "volume",
+            "ls",
+            "--quiet",
+            "--filter",
+            f"label=com.docker.compose.project={project_name()}",
+            "--filter",
+            f"label=com.docker.compose.volume={name}",
+        ).split()
+        for volume in volumes:
+            result = ask("docker", "volume", "rm", volume)
+            if result.returncode:
+                print(f"volume {volume}: kept: {result.stderr.strip()}", file=sys.stderr)
+
+
 def env() -> None:
-    """Before a start (initializeCommand): `refresh`, and make the shared volumes."""
+    """Before a start (initializeCommand): refresh and prepare shared volumes."""
     for volume in SHARED_VOLUMES:
         capture("docker", "volume", "create", volume)
     refresh()
+    make_shared_environment()
+    old_volumes()
 
 
 def make_mount_points() -> None:
@@ -521,11 +660,11 @@ def make_mount_points() -> None:
             (ROOT / mount).mkdir(exist_ok=True)
 
 
-def refresh() -> None:
+def refresh(*, validate_idle: bool = True) -> None:
     """Write .env and the venvs' mount points, and drop a stale dev container so it is rebuilt."""
     make_mount_points()
     path = ROOT / ".env"
-    body = env_file()
+    body = env_file(validate_idle=validate_idle)
     if not path.is_file() or path.read_text() != body:
         path.write_text(body)
     if why := outdated():
@@ -1212,6 +1351,14 @@ def stop_here(status: str, signum: int) -> int:
     return 0
 
 
+def running_container() -> bool:
+    """Whether the dev container runs. If Docker failed, which it has said, assume it does."""
+    try:
+        return bool(container_id("--filter", "status=running"))
+    except DevError:
+        return True
+
+
 def run(args: list[str]) -> int:
     """Run a command, after its options (`from_host`), in the devcontainer: its exit code."""
     asked, command = from_host(args)
@@ -1229,19 +1376,22 @@ def run(args: list[str]) -> int:
         returncode = execute(command, this, names=asked.names, secrets=secrets)
         if this.status.is_file() and (status := this.status.read_text()):
             return int(status)
+        began = this.status.is_file()  # else the call was stopped, or the container went, first
         stop(this.status, signal.SIGTERM)  # the CLI was killed or cut off; its command may run on
     cli_failed = returncode != 0 and this.via != "docker"
     if cli_failed and headless():  # most likely npx has no copy; `make up` wouldn't fetch one
         msg = f"{this.via} failed ({returncode})"
         raise not_ready(msg, "make help")
     if returncode != 0:
+        if not began and not headless() and not running_container():
+            print(GONE_MESSAGE, file=sys.stderr)
         return returncode  # the CLI's own failure: no container, no such command
     msg = f"{command[0]} never reported its exit status: the output of {this.via} was cut short"
     raise DevError(msg)
 
 
 def down() -> None:
-    refresh()
+    refresh(validate_idle=False)
     compose_down("--remove-orphans")
 
 
@@ -1250,15 +1400,21 @@ def clean() -> None:
 
     Its compose project (containers, network, its volumes, the images it built) and the images
     the devcontainer CLI layered on them, plus images labelled for this checkout. Shared caches (the
-    uv-cache and pnpm-store volumes, the build cache) stay.
+    uv-shared and pnpm-store volumes, the build cache) stay.
     """
-    refresh()
+    refresh(validate_idle=False)
     images: set[str] = set()
     project = f"label=com.docker.compose.project={project_name()}"
     for cid in capture("docker", "ps", "--all", "--quiet", "--filter", project).split():
         image = json.loads(capture("docker", "inspect", cid))[0]["Config"]["Image"]
         images |= {image, image.removesuffix("-uid")}
     compose_down("--volumes", "--rmi", "local", "--remove-orphans", quiet=True)
+    if capture("docker", "ps", "--all", "--quiet", "--filter", project):
+        msg = "cannot clean shared environment: containers of this project remain"
+        raise DevError(msg)
+    old_volumes()
+    if ask("docker", "volume", "inspect", UV_SHARED_VOLUME).returncode == 0:
+        remove_shared_environment(project_name())
     images.add(f"{project_name()}-dev")
     checkout = f"label={CHECKOUT_LABEL}={ROOT}"
     images |= set(capture("docker", "images", "--quiet", "--filter", checkout).split())
@@ -1619,6 +1775,9 @@ def relay() -> None:
     the client's messages.
     """
     told = json.loads(sys.stdin.readline())
+    if Path(IDLE_MARKER).exists():
+        relay_say({"error": {"message": IDLE_MESSAGE}})
+        return
     try:
         if not await_app(start=told["start"]):
             relay_say({"result": None})
